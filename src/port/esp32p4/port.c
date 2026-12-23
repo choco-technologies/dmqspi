@@ -25,11 +25,17 @@
  *  - Its supply (LDO_VO2, 1.8 V) and its clock (the MPLL, 400 MHz) are set up here.
  *  - Commands go out by MSPI3 on eight lines in the DTR mode (the mode registers of the chip are reached that way also when the
  *    data are sixteen lines wide). The mapped window uses sixteen lines with data_lines=16.
- *  - The sampling of the data is not tuned: up to 20 MHz.
+ *  - Up to 20 MHz the data are sampled as they come. Above it the DQS strobe is tuned when the window is mapped (its phase, then
+ *    the delay lines of the pads), the way ESP-IDF does it; the commands stay at 20 MHz.
  */
 
 #define MPLL_MHZ            400U
-#define MAX_CLOCK_HZ        20000000U       /* above it the DQS timing has to be tuned */
+#define SLOW_MHZ            20U             /* the commands, and what needs no tuning */
+#define MAX_CLOCK_HZ        200000000U
+#define TUNING_BYTES        128U
+#define TUNING_ADDRESS      0x80U
+#define PHASES              4U
+#define DELAYS              31U
 #define LDO_PSRAM_UNIT      1               /* LDO_VO2 */
 #define LDO_PSRAM_MV        1800
 #define PSRAM_VADDR         0x48000000U
@@ -53,6 +59,9 @@ static struct
     dmqspi_config_t     config;
     dmqspi_mode_t       mode;
     uint32_t            clock_hz;
+    uint8_t             phase;              /* what the tuning chose (indexes) */
+    uint8_t             delay;
+    uint32_t            delays_ok;          /* bit n: the delay n read back the pattern */
     uint32_t            pages;
 } s_q;
 
@@ -168,7 +177,13 @@ static int mpll_start(void)
 
 /* ---- The controller ---- */
 
-static void controller_start(uint32_t clock_mhz)
+static void set_bus_clock(uint32_t id, uint32_t mhz)
+{
+    int __DECLARE_RCC_ATOMIC_ENV __attribute__((unused)) = 0;
+    psram_ctrlr_ll_set_bus_clock(id, MPLL_MHZ / mhz);
+}
+
+static void controller_start(void)
 {
     int __DECLARE_RCC_ATOMIC_ENV __attribute__((unused)) = 0;
 
@@ -176,6 +191,8 @@ static void controller_start(uint32_t clock_mhz)
     psram_ctrlr_ll_reset_module_clock(PSRAM_CTRLR_LL_MSPI_ID_2);
     psram_ctrlr_ll_select_clk_source(PSRAM_CTRLR_LL_MSPI_ID_2, PSRAM_CLK_SRC_MPLL);
     psram_ctrlr_ll_select_clk_source(PSRAM_CTRLR_LL_MSPI_ID_3, PSRAM_CLK_SRC_MPLL);
+    psram_ctrlr_ll_enable_core_clock(PSRAM_CTRLR_LL_MSPI_ID_2, true);
+    psram_ctrlr_ll_set_core_clock_div(PSRAM_CTRLR_LL_MSPI_ID_2, 1);
 
     mspi_timing_ll_pin_drv_set(2);
     mspi_timing_ll_enable_dqs(true);
@@ -188,8 +205,8 @@ static void controller_start(uint32_t clock_mhz)
     psram_ctrlr_ll_enable_16to18_ecc(PSRAM_CTRLR_LL_MSPI_ID_2, false);
     psram_ctrlr_ll_enable_ecc_addr_conversion(PSRAM_CTRLR_LL_MSPI_ID_2, false);
     psram_ctrlr_ll_enable_pms_region_ecc(PSRAM_CTRLR_LL_MSPI_ID_2, 0, false);
-    psram_ctrlr_ll_set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_2, MPLL_MHZ / clock_mhz);
-    psram_ctrlr_ll_set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_3, MPLL_MHZ / clock_mhz);
+    set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_2, SLOW_MHZ);
+    set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_3, SLOW_MHZ);
     psram_ctrlr_ll_enable_dll(PSRAM_CTRLR_LL_MSPI_ID_2, true);
     psram_ctrlr_ll_enable_dll(PSRAM_CTRLR_LL_MSPI_ID_3, true);
 }
@@ -219,6 +236,111 @@ static void controller_map(const dmqspi_map_request_t *request)
     psram_ctrlr_ll_enable_wr_splice(id, true);
     psram_ctrlr_ll_enable_rd_splice(id, true);
     psram_ctrlr_ll_enable_variable_dummy(PSRAM_CTRLR_LL_MSPI_ID_3, true);
+}
+
+/* The pattern of ESP-IDF for the tuning: edges on every line in both directions */
+static const uint32_t s_tuning_pattern[TUNING_BYTES / 4U] =
+{
+    0x7f786655, 0xa5ff005a, 0x3f3c33aa, 0xa5ff5a00, 0x1f1e9955, 0xa5005aff, 0x0f0fccaa, 0xa55a00ff,
+    0x07876655, 0xffa55a00, 0x03c333aa, 0xff00a55a, 0x01e19955, 0xff005aa5, 0x00f0ccaa, 0xff5a00a5,
+    0x80786655, 0x00a5ff5a, 0xc03c33aa, 0x00a55aff, 0xe01e9355, 0x00ff5aa5, 0xf00fccaa, 0x005affa5,
+    0xf8876655, 0x5aa5ff00, 0xfcc333aa, 0x5affa500, 0xfee19955, 0x5a00a5ff, 0x11f0ccaa, 0x5a00ffa5,
+};
+
+static const mspi_ll_dqs_phase_t s_phases[PHASES] =
+{
+    MSPI_LL_DQS_PHASE_67_5, MSPI_LL_DQS_PHASE_78_75, MSPI_LL_DQS_PHASE_90, MSPI_LL_DQS_PHASE_101_25,
+};
+
+static void set_phase(mspi_ll_dqs_phase_t phase)
+{
+    mspi_timing_ll_set_dqs_phase(MSPI_LL_DQS_ID_0, phase);
+    mspi_timing_ll_set_dqs_phase(MSPI_LL_DQS_ID_1, phase);
+}
+
+/** The delay n of 31: the strobes later than the data (0..14), neither (15), the data later than the strobes (16..30) */
+static void set_delay(uint32_t n)
+{
+    uint32_t data = n < 15U ? 0U : n - 15U;
+    uint32_t strobe = n < 15U ? 15U - n : 0U;
+    for (int pin = 0; pin < MSPI_LL_PIN_MAX; pin++)
+        mspi_timing_ll_set_delayline(pin, pin == MSPI_LL_PIN_DQS0 || pin == MSPI_LL_PIN_DQS1 ? strobe : data);
+}
+
+/** The pattern, `tx` to write it or `rx` to read it back, with the commands of the mapped window, by MSPI3 */
+static void pattern_transfer(const dmqspi_command2_t *command, const uint32_t *tx, uint32_t *rx)
+{
+    for (uint32_t done = 0; done < TUNING_BYTES; done += PSRAM_CTRLR_LL_FIFO_MAX_BYTES)
+    {
+        uint32_t words = done / 4U;
+        psram_ctrlr_ll_common_transaction(PSRAM_CTRLR_LL_MSPI_ID_3, command->instruction, 16, TUNING_ADDRESS + done, 32,
+                                          2U * command->cmd.dummy_cycles,
+                                          tx != NULL ? (uint8_t *)&tx[words] : NULL, tx != NULL ? PSRAM_CTRLR_LL_FIFO_MAX_BYTES * 8U : 0U,
+                                          rx != NULL ? (uint8_t *)&rx[words] : NULL, rx != NULL ? PSRAM_CTRLR_LL_FIFO_MAX_BYTES * 8U : 0U,
+                                          false);
+    }
+}
+
+/** Whether the pattern reads back at the clock that is being tuned */
+static bool reads_back(const dmqspi_command2_t *read, uint32_t mhz)
+{
+    uint32_t data[TUNING_BYTES / 4U] = { 0 };
+    psram_ctrlr_ll_enable_variable_dummy(PSRAM_CTRLR_LL_MSPI_ID_3, false);
+    set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_3, mhz);
+    pattern_transfer(read, NULL, data);
+    set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_3, SLOW_MHZ);
+    return memcmp(data, s_tuning_pattern, TUNING_BYTES) == 0;
+}
+
+/** The longest run of set bits: its length, *end = the index of its last bit */
+static uint32_t longest_run(uint32_t ok, uint32_t count, uint32_t *end)
+{
+    uint32_t best = 0, run = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        run = (ok & (1U << i)) != 0U ? run + 1U : 0U;
+        if (run > best)
+        {
+            best = run;
+            *end = i;
+        }
+    }
+    return best;
+}
+
+/** The phase of the strobe and then the delay lines that read right at `mhz`; 0 or -EIO */
+static int tune(const dmqspi_map_request_t *request, uint32_t mhz)
+{
+    uint32_t ok = 0, end = 0;
+
+    set_phase(0);
+    set_delay(15U);
+    pattern_transfer(&request->write_cmd, s_tuning_pattern, NULL);
+
+    for (uint32_t i = 0; i < PHASES; i++)
+    {
+        set_phase(s_phases[i]);
+        ok |= reads_back(&request->read_cmd, mhz) ? 1U << i : 0U;
+    }
+    uint32_t length = longest_run(ok, PHASES, &end);
+    if (length == 0U)
+        return -EIO;
+    s_q.phase = (uint8_t)(end + 1U - length);
+    set_phase(s_phases[s_q.phase]);
+
+    ok = 0;
+    for (uint32_t i = 0; i < DELAYS; i++)
+    {
+        set_delay(i);
+        ok |= reads_back(&request->read_cmd, mhz) ? 1U << i : 0U;
+    }
+    s_q.delays_ok = ok;
+    length = longest_run(ok, DELAYS, &end);
+    if (length <= 1U)
+        return -EIO;
+    s_q.delay = (uint8_t)(end - length / 2U);
+    set_delay(s_q.delay);
+    return 0;
 }
 
 /** A command on MSPI3: the instruction of 16 bits and the address of 32 on eight lines, DTR */
@@ -287,9 +409,9 @@ dmod_dmqspi_port_api_declaration(1.0, int, _init, ( const dmqspi_config_t *confi
     if (config->data_lines != 8U && config->data_lines != 16U)
         return -ENOTSUP;
     uint32_t clock_mhz = config->clock_hz / 1000000U;
-    if (config->clock_hz > MAX_CLOCK_HZ || clock_mhz == 0U)
+    if (config->clock_hz > MAX_CLOCK_HZ || clock_mhz < 2U)
     {
-        DMOD_LOG_ERROR("dmqspi: %u Hz: this port runs the PSRAM at 1..%u MHz\n", (unsigned)config->clock_hz, (unsigned)(MAX_CLOCK_HZ / 1000000U));
+        DMOD_LOG_ERROR("dmqspi: %u Hz: this port runs the PSRAM at 2..%u MHz\n", (unsigned)config->clock_hz, (unsigned)(MAX_CLOCK_HZ / 1000000U));
         return -ENOTSUP;
     }
 
@@ -301,7 +423,7 @@ dmod_dmqspi_port_api_declaration(1.0, int, _init, ( const dmqspi_config_t *confi
     Dmod_EnterCritical();
     int ret = mpll_start();
     if (ret == 0)
-        controller_start(clock_mhz);
+        controller_start();
     Dmod_ExitCritical();
     if (ret != 0)
     {
@@ -362,13 +484,29 @@ dmod_dmqspi_port_api_declaration(1.0, int, _enter_memory_mapped, ( dmqspi_instan
     if (pages == 0U || pages > MAX_PAGES)
         return -EINVAL;
 
+    uint32_t mhz = MPLL_MHZ / (MPLL_MHZ / (s_q.config.clock_hz / 1000000U));
     Dmod_EnterCritical();
+    int ret = mhz > SLOW_MHZ ? tune(request, mhz) : 0;
+    if (ret != 0)
+    {
+        Dmod_ExitCritical();
+        DMOD_LOG_ERROR("dmqspi: nothing reads back at %u MHz (delays 0x%08X)\n", (unsigned)mhz, (unsigned)s_q.delays_ok);
+        return ret;
+    }
+    /* The reads with a wrong timing leave the FIFO of the data that the strobe clocks in out of step: reset the controller. The
+     * phase and the delays are in the registers of the pads and stay. */
+    if (mhz > SLOW_MHZ)
+        controller_start();
     controller_map(request);
+    set_bus_clock(PSRAM_CTRLR_LL_MSPI_ID_2, mhz);
     for (uint32_t i = 0; i < pages; i++)
         mmu_ll_write_entry(MMU_ID_PSRAM, i, mmu_ll_format_paddr(MMU_ID_PSRAM, i * PAGE_SIZE, MMU_TARGET_PSRAM0), MMU_TARGET_PSRAM0);
     cache_call(ROM_CACHE_INVALIDATE, CACHE_MAP_L1_DCACHE | CACHE_MAP_L2_CACHE, PSRAM_VADDR, pages * PAGE_SIZE);
     Dmod_ExitCritical();
 
+    if (mhz > SLOW_MHZ)
+        DMOD_LOG_INFO("dmqspi: tuned for %u MHz: phase %u, delay %u (reads right: 0x%08X)\n", (unsigned)mhz, (unsigned)s_q.phase,
+                      (unsigned)s_q.delay, (unsigned)s_q.delays_ok);
     s_q.pages = pages;
     s_q.mode = dmqspi_mode_memory_mapped;
     if (info != NULL)
