@@ -62,6 +62,12 @@ target_include_directories(${DMOD_MODULE_NAME} BEFORE PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# ESP32-P4: the register and ll headers of ESP-IDF 6.1 that the port is written against (esp32p4/idf/README.md)
+if(DMOD_CPU_FAMILY STREQUAL "esp32p4")
+    target_include_directories(${DMOD_MODULE_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/esp32p4/idf ${CMAKE_CURRENT_SOURCE_DIR}/esp32p4/idf/esp32p4)
+    target_compile_options(${DMOD_MODULE_NAME} PRIVATE -std=gnu11)   # (the headers of ESP-IDF use typeof and asm)
+endif()
+
 target_include_directories(${DMOD_MODULE_NAME}_if INTERFACE
     ${CMAKE_SOURCE_DIR}/include
 )

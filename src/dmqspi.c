@@ -96,7 +96,7 @@ dmod_dmqspi_api_declaration(1.0, bool, _validate_config, ( const dmqspi_config_t
         return false;
     if (config->bank != dmqspi_bank_1 && config->bank != dmqspi_bank_2)
         return false;
-    if (config->data_lines != 0 && config->data_lines != 1 && config->data_lines != 2 && config->data_lines != 4 && config->data_lines != 8)
+    if (config->data_lines != 0 && config->data_lines != 1 && config->data_lines != 2 && config->data_lines != 4 && config->data_lines != 8 && config->data_lines != 16)
         return false;
     return true;
 }
@@ -143,7 +143,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmqspi, dmdrvi_context_t, _create, ( dmini_
     read_config(&context->config, config, section);
     if (!dmqspi_validate_config(&context->config))
     {
-        DMOD_LOG_ERROR("dmqspi: invalid configuration in [%s] (flash_size must be a power of two)\n", section);
+        DMOD_LOG_ERROR("dmqspi: invalid configuration in [%s] (flash_size must be a power of two, data_lines 1, 2, 4, 8 or 16)\n", section);
         Dmod_Free(context);
         return NULL;
     }
