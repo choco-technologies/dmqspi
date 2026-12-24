@@ -45,7 +45,7 @@ DMOD_TEST_STEP(validate_config_zero_clock)
 
 DMOD_TEST_STEP(validate_config_data_lines)
 {
-    static const uint8_t good[] = { 0, 1, 2, 4, 8 };
+    static const uint8_t good[] = { 0, 1, 2, 4, 8, 16 };
     for (unsigned i = 0; i < sizeof(good); i++)
     {
         dmqspi_config_t c = valid_config();
@@ -55,7 +55,7 @@ DMOD_TEST_STEP(validate_config_data_lines)
     dmqspi_config_t c = valid_config();
     c.data_lines = 3;
     DMOD_TEST_EXPECT_FALSE(dmqspi_validate_config(&c));
-    c.data_lines = 16;
+    c.data_lines = 32;
     DMOD_TEST_EXPECT_FALSE(dmqspi_validate_config(&c));
 }
 
